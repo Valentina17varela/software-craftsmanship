@@ -45,9 +45,12 @@ Transactions are the main ACID feature in practice. Example: create a user and t
 
 Tie every schema decision to these:
 
-- **Data volume**: how much data exists, and whether it must be split across stores.
-- **Access patterns**: the most important factor. For each endpoint, ask which queries it needs to support.
-- **Consistency requirements**: money and inventory need ACID in one database. Feeds and like counts can be eventually consistent and denormalized.
+- **Data volume**: Where data can live? (single db VS distributed)
+How much data exists, and whether it must be split across stores.
+- **Access patterns**: How is data queried? (drives indexes and structure)
+The most important factor. For each endpoint, ask which queries it needs to support.
+- **Consistency requirements**: How strict? (ACID VS eventual consistency) 
+Money and inventory need ACID in one database. Feeds and like counts can be eventually consistent and denormalized.
 
 In an interview, say the reason out loud: "Likes can be eventually consistent, so I'll denormalize the like count into the posts table."
 
@@ -141,6 +144,14 @@ Do not store large files (images, videos) in a relational database. Store the fi
 ## Example decision
 
 Users and orders need transactions, so use Postgres. Index `user_id` on orders for the "my orders" query. Product search goes to Elasticsearch, fed by CDC, so search results can be a few seconds stale.
+
+## Wrapp Up
+1. Choose a DB, impacts how data is stored
+2. Outline columns
+3. Add primary and foreign keys
+4. Determine what indexes you need
+5. Determine wheter to denormalize
+6. Consider if sharding is needed, if yes, choose a partition key
 
 ## Related
 

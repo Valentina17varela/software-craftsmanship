@@ -25,7 +25,8 @@ flowchart LR
 | **Use for compute** | Good first step; simple | Default for stateless services |
 | **Use for storage** | Limited (a single Postgres handles a few TB) | Requires [sharding](#sharding) |
 
-Guideline: scale stateless compute horizontally behind a load balancer. Scale storage horizontally only when the numbers justify it.
+> [!NOTE]
+> Scale stateless compute horizontally behind a load balancer. Scale storage horizontally only when the numbers justify it.
 
 ## Scaling compute
 
@@ -50,12 +51,20 @@ flowchart TD
 
 Sharding splits data across multiple independent servers. Reasons: storage limit, write throughput, or read load replicas cannot absorb.
 
+Partitioning and sharding are often used interchangeably. Strictly, partitioning splits a table inside one database instance (horizontal: rows per partition, such as one partition per year of orders; vertical: columns per partition). Sharding splits data across machines. Be clear whether your data lives on one machine or many.
+
 ### The shard key decides everything
 
 For a user-centric app like Instagram, shard by `user_id`:
 
 - A user's posts, likes, and comments live on one shard, so user-scoped queries are fast.
 - Global queries ("trending posts across all users") must hit every shard and merge results.
+
+### Choosing a good shard key
+
+- **High cardinality:** many unique values. A boolean key gives at most two shards.
+- **Even distribution:** a country key fails when 90% of users are in the US. Creation timestamps send all new writes to the newest shard.
+- **Aligns with queries:** the main queries should hit one shard. `user_id` for a user-centric app and `order_id` for orders are good keys. `is_premium` and `created_at` are bad ones.
 
 ### Sharding strategies
 
@@ -64,6 +73,8 @@ For a user-centric app like Instagram, shard by `user_id`:
 | **Hash** | `hash(key) % N` | Even distribution; avoids hot spots | Adding shards moves most keys (see [consistent hashing](#consistent-hashing)) |
 | **Range** | Key ranges per shard (A-F, G-M, ...) | Good for range queries; natural for multi-tenant SaaS | Hot spots if one range gets most traffic |
 | **Directory** | Lookup table maps key to shard | Flexible | Extra lookup on every request; rarely worth it |
+
+Hash sharding is the default, and what interviewers assume unless you say otherwise. Range sharding fits multi-tenant systems, where each tenant queries only its own range. Directory sharding adds a lookup to every request and a single point of failure, so it rarely appears in interviews.
 
 ### Problems sharding creates
 
@@ -74,11 +85,32 @@ flowchart LR
     SH --> P3["Resharding<br/>moving data is expensive"]
 ```
 
-- **Cross-shard transactions:** a bank transfer between accounts on different shards needs distributed transactions or sagas. Both are complex and slow. Design shard boundaries to avoid them.
-- **Hot spots:** one celebrity's shard gets hammered while others sit idle.
-- **Resharding:** adding a shard means moving a lot of data.
+- **Cross-shard transactions:** a single-database transaction cannot span shards. Design shard boundaries so each user's data lives on one shard. When you must coordinate, use [sagas](../patterns/multi-step-processes.md) with compensating actions (for example, refund User A if crediting User B fails). Two-phase commit is the textbook answer, but production systems avoid it because it is slow and can stall when a participant fails. Eventual consistency is fine for denormalized counts such as follower totals.
+- **Hot spots:** one celebrity's shard gets hammered while others sit idle. Mitigate by isolating hot keys on dedicated shards, using compound keys (for example, `hash(user_id + date)`), or splitting shards automatically (MongoDB's balancer does this; Vitess resharding is operator-driven). Detect hot spots by comparing latency, CPU, and request volume per shard.
+- **Cross-shard queries:** a global query such as "top 10 posts" hits every shard. Cache its result for a few minutes, denormalize the data onto the user's shard, or precompute it with a background job. Accept the cost only for rare queries.
+- **Resharding:** adding a shard means moving a lot of data. Consistent hashing limits how much moves.
 
-Guideline: do not shard early. A well-tuned single database with replicas handles much more than most people expect. Do the capacity math first. For example, 10K writes per second and 100 GB of data usually do not need sharding. Then name the shard key and its trade-off: fast for X queries, slow for Y queries.
+> [!NOTE]
+> Do not shard early. A well-tuned single database with replicas handles much more than most people expect. Do the capacity math first. For example, 10K writes per second and 100 GB of data usually do not need sharding. Then name the shard key and its trade-off: fast for X queries, slow for Y queries.
+
+### Sharding in modern databases
+
+You rarely implement sharding yourself. The distribution mechanisms differ:
+
+- **Cassandra** uses a partitioner (Murmur3 by default) with virtual nodes, a form of consistent hashing.
+- **DynamoDB** hashes the partition key to route items and splits partitions as they grow. It does not expose a ring.
+- **MongoDB** shards on range-based chunks of the shard key (or of a hashed key). A balancer splits and migrates chunks. This is not consistent hashing.
+- **Vitess** and **Citus** sit in front of MySQL or PostgreSQL to route queries and handle resharding. **Aurora** and **Spanner** offer distributed SQL.
+
+### Sharding in interviews
+
+Bring up sharding only after you show that one database is not enough:
+
+- **Storage:** "500M users with 5 KB each is 2.5 TB. A single Postgres can hold that, but 10x growth needs sharding."
+- **Write throughput:** "50K writes per second at peak is more than one database handles."
+- **Read throughput:** "Even with replicas, 100M daily active users make the read load too high for one primary."
+
+Then propose a shard key from the access patterns ("most queries are scoped to one user, so `user_id`"), a distribution strategy ("hash the `user_id`"), the trade-off ("trending across all users needs every shard, so we precompute it"), and how you will grow ("start with 64 shards and use consistent hashing so adding shards moves little data"). The most common mistake is sharding before proving it is necessary.
 
 ## Consistent hashing
 
@@ -103,9 +135,75 @@ flowchart TB
 - **Remove a server:** only its keys move to the next server clockwise.
 - Result: about 10% of keys move when adding one server to a 10-server cluster, instead of about 90% with modulo hashing.
 
-Where it is used: Memcached and Redis Cluster (cache nodes), Cassandra and DynamoDB (sharding), some load balancers, and CDNs.
+Where it is used: Memcached (cache nodes), Cassandra and DynamoDB (sharding), some load balancers, and CDNs.
 
-Guideline: you rarely need to explain the algorithm. Describe the outcome: "we'll use consistent hashing to distribute keys across cache nodes so adding a node does not move most of the data." Bring it up when discussing elastic scaling.
+Redis Cluster does not use a ring. It splits the key space into 16,384 hash slots (`CRC16(key) mod 16384`) and assigns slot ranges to nodes. That is simpler to reason about but needs more coordination when rebalancing.
+
+> [!NOTE]
+> You rarely need to explain the algorithm. Describe the outcome: "we'll use consistent hashing to distribute keys across cache nodes so adding a node does not move most of the data." Bring it up when discussing elastic scaling.
+
+### Virtual nodes do not fix hot keys
+
+Virtual nodes spread keys evenly, but they do not spread traffic. A concert that gets 100x the reads of other events still overloads one node. The fixes are:
+
+- **Read replicas** for popular keys, with reads load-balanced across them (the most common fix).
+- **Key salting:** append a suffix such as `taylor-swift-{0..9}` so the key lands on several nodes, then aggregate the reads.
+- **Adaptive rebalancing:** move key ranges off overloaded nodes. DynamoDB does this automatically.
+
+In an interview, say it this way: virtual nodes prevent structural imbalance (uneven key distribution), while replication and salting prevent workload imbalance (uneven traffic).
+
+### Data movement in practice
+
+Consistent hashing decides where data lives. It does not move data when a node fails. Systems usually promote a replica instead: DynamoDB replicates each partition across three availability zones, and Cassandra replicates to N consecutive nodes on the ring. Data moves only during planned membership changes, and even then only a bounded fraction of keys moves.
+
+Most interviews need one sentence: "DynamoDB or Cassandra uses consistent hashing under the hood." Go deeper only for infrastructure questions, such as designing a distributed database, cache, or message broker.
+
+## Caching
+
+Caching keeps frequently read data in a faster store so most reads skip the database. Reading a user profile from Postgres may take about 50 ms, while Redis takes about 1 ms. The cost is invalidation and failure handling.
+
+### Where to cache
+
+| Layer | What it holds | When to use |
+|---|---|---|
+| **External** ([Redis](../building-blocks/distributed-cache.md), Memcached) | Data shared by all app servers | Default answer for high-traffic reads |
+| **CDN** ([cdn.md](../building-blocks/cdn.md)) | Static media, close to users | Media at scale. Example: 250-300 ms from Virginia to India without a CDN, 20-40 ms from a nearby edge |
+| **Client-side** | Browser HTTP cache, mobile local storage | Offline use or repeated downloads. The backend has little control, so invalidation is harder |
+| **In-process** | Small hot values: config, feature flags, rate-limit counters | Optimization after an external cache, never a replacement. Each instance has its own copy |
+
+### Cache patterns
+
+| Pattern | How it works | Trade-off | Use when |
+|---|---|---|---|
+| **Cache-aside** | App checks the cache; on a miss it reads the DB, stores the result, and returns it | Keeps the cache lean; a miss adds latency | Default in interviews |
+| **Write-through** | Writes go to the cache, which synchronously writes the DB before acknowledging | Slower writes; can cache data never read; dual-write failures are possible | Reads must always be fresh and slower writes are acceptable |
+| **Write-behind** | Writes go to the cache, which flushes to the DB asynchronously | Very fast writes; data is lost if the cache crashes before flushing | High write throughput with eventual consistency (analytics, metrics) |
+| **Read-through** | The cache fetches from the DB on a miss | Centralizes logic; needs a caching library or service | Rarely in interviews, except for CDN-like infrastructure |
+
+Redis does not support write-through natively, so you need application code or a framework for it.
+
+### Eviction policies
+
+- **LRU:** evicts the least recently used item. The default in many systems.
+- **LFU:** evicts the least frequently used item. Good when some keys stay popular, such as trending videos.
+- **FIFO:** evicts the oldest insertion and ignores usage. Rarely used beyond simple layers.
+- **TTL:** an expiration time per key, not an eviction policy by itself. Combine it with LRU or LFU. Required when data must refresh, such as API responses or session tokens.
+
+### Common caching problems
+
+- **Cache stampede (thundering herd):** a popular key expires and many requests rebuild it at once. Use request coalescing (single flight) so one request rebuilds the key while the others wait. Cache warming helps only with TTL-based expiry.
+- **Consistency:** the DB is written first, so the cache can serve stale data for a while. Delete the cache entry after a DB write, use short TTLs, or accept eventual consistency for feeds and metrics.
+- **Hot keys:** one key gets extreme traffic, such as a celebrity profile, and overloads one node even with a high hit rate. See [virtual nodes do not fix hot keys](#virtual-nodes-do-not-fix-hot-keys) and [scaling-reads](../patterns/scaling-reads.md).
+
+### Caching in an interview
+
+1. Name the bottleneck with numbers, for example "500 DB reads per second at 30 ms each".
+2. Decide what to cache: data that is read often, changes rarely, and is expensive to fetch.
+3. Choose a pattern. Default to cache-aside.
+4. Set eviction: LRU with a TTL.
+5. Address the downside: how you invalidate on writes, and what happens if Redis fails (fall back to the DB with circuit breakers).
+
+Pick one or two problems that matter for your design instead of listing all of them. Don't cache everything: a well-indexed database is often enough.
 
 ## Scaling reads and writes
 
@@ -134,6 +232,9 @@ Guideline: you rarely need to explain the algorithm. Describe the outcome: "we'l
 - Choosing a shard key that makes the main query a scatter-gather across all shards.
 - Scaling compute vertically when stateless horizontal scaling is simpler.
 - Assuming resharding is free.
+- Adding a cache before identifying the database bottleneck, or without a plan for invalidation.
+- Using an in-process cache as the only cache layer. Each instance keeps its own copy, so updates don't reach the others.
+- Believing consistent hashing balances traffic. It balances keys; hot keys need replication or salting.
 
 ## Example decision
 
@@ -151,4 +252,7 @@ The app servers are stateless, so scale them horizontally behind a load balancer
 
 - Hello Interview, [Core Concepts: Sharding](https://www.hellointerview.com/learn/system-design/in-a-hurry/core-concepts)
 - Hello Interview, [Core Concepts: Consistent Hashing](https://www.hellointerview.com/learn/system-design/in-a-hurry/core-concepts)
-- Personal notes: "scalability (vertical and horizontal for compute, sharding and consist hashing for storage)"
+- Hello Interview, [Caching](https://www.hellointerview.com/learn/system-design/core-concepts/caching)
+- Hello Interview, [Sharding](https://www.hellointerview.com/learn/system-design/core-concepts/sharding)
+- Hello Interview, [Consistent Hashing](https://www.hellointerview.com/learn/system-design/core-concepts/consistent-hashing)
+

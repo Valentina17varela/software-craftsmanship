@@ -138,8 +138,8 @@ Reading a user profile from Postgres may take about 50 ms, while Redis takes abo
 
     In practice, this requires a cache implementation that supports write-through, like a caching library with a data store plugin. When you write to the cache, the library handles calling your database write logic before acknowledging the write. Redis itself does not natively support write-through, so you need application code or a framework to implement this pattern.
 
-   > [!NOTE]
-    > Use this when reads must always return fresh data and your system can tolerate slightly slower writes.
+> [!NOTE]
+> Use this when reads must always return fresh data and your system can tolerate slightly slower writes.
 
 <center>
 <img src="../resources/write-through.png" width="500"/>
@@ -149,8 +149,8 @@ Reading a user profile from Postgres may take about 50 ms, while Redis takes abo
 
     This makes writes very fast, but introduces risk. If the cache crashes before flushing, you can lose data. This is best for workloads where occasional data loss is acceptable.
 
-   > [!NOTE]
-    > Use this when you need high write throughput and eventual consistency is acceptable. Common in analytics and metrics pipelines
+> [!NOTE]
+> Use this when you need high write throughput and eventual consistency is acceptable. Common in analytics and metrics pipelines
 
 <center>
 <img src="../resources/write_behind.png" width="500"/>

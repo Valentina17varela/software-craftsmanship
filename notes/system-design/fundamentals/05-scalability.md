@@ -47,6 +47,233 @@ flowchart TD
     S -. "only when capacity math<br/>shows you need it" .- NOTE[" "]
 ```
 
+<br>
+
+## Caching
+
+A cache is just a temporary storage that keeps recently used data handy so you can get it much faster next time so most reads skip the database.
+
+Reading a user profile from Postgres may take about 50 ms, while Redis takes about 1 ms. The cost is invalidation and failure handling.
+
+### Where to cache
+
+- Read-heavy workload
+- Expensive queries
+- High database CPU
+- Latency requirements
+
+| Layer | What it holds | When to use |
+|---|---|---|
+| **External** ([Redis](../building-blocks/distributed-cache.md), Memcached) | Data shared by all app servers | Default answer for high-traffic reads |
+| **CDN** ([cdn.md](../building-blocks/cdn.md)) | Static media, close to users | Media at scale. Example: 250-300 ms from Virginia to India without a CDN, 20-40 ms from a nearby edge |
+| **Client-side** | Browser HTTP cache, mobile local storage | Offline use or repeated downloads. The backend has little control, so invalidation is harder |
+| **In-process** | Small hot values: config, feature flags, rate-limit counters | Optimization after an external cache, never a replacement. Each instance has its own copy |
+
+1. **External Cache:** Is a standalone cache service that your application talks to over the network. You store frequently accessed data in something like Redis or Memcached so you do not have to hit the database every time.
+
+    External caches scale well because every application server can share the same cache. They also support eviction policies like LRU and expiration via TTL so your memory footprint stays controlled.
+
+<center>
+<img src="../resources/external_caching.png" width="500"/>
+</center>
+
+2. **CDN (Content Delivery Network):** geographically distributed network of servers that caches content close to users. Instead of every request traveling to your origin server, a CDN stores copies of your content at edge servers around the world.
+
+    How it works:
+    - A user requests an image from your app.
+    - The request goes to the nearest CDN edge server.
+    - If the image is cached there, it is returned immediately.
+    - If not, the CDN fetches it from your origin server, stores it, and returns it.
+    - Future users in that region get the image instantly from the CDN.
+
+<center>
+<img src="../resources/cdn_caching.png" width="500"/>
+</center>
+
+3. **Client-Side Caching:** Client-side caching stores data close to the requester to avoid unnecessary network calls. This usually means the user's device, like a browser (HTTP cache, localStorage) or mobile app using local memory or on-device storage.
+
+    But it can also mean caching within a client library. For example, Redis clients cache cluster metadata like which nodes are in the cluster and which slots are assigned to them. That way, the client can route requests directly to the right node without querying the cluster on every operation.
+
+<center>
+<img src="../resources/client_side_caching.png" width="500"/>
+</center>
+
+4. **In-Process Caching:** if your service keeps requesting the same small pieces of data again and again, store them in a local cache inside the process. Reads from local memory are even faster than reads from Redis because they avoid any network call.
+
+    This light-weight form of caching makes sense for small pieces of data that are requested frequently like:
+    - Configuration values
+    - Feature flags
+    - Small reference datasets
+    - Hot keys
+    - Rate limiting counters
+    - Precomputed values
+
+    > [!NOTE]
+    > In-process caching is blazing fast, but it comes with obvious limitations. Each instance of your application has its own cache, so cached data is not shared across servers. If one instance updates or invalidates a cached value, the others will not know
+
+<center>
+<img src="../resources/inprocess_caching.png" width="500"/>
+</center>
+
+
+### Cache Architectures
+
+| Pattern | How it works | Trade-off | Use when |
+|---|---|---|---|
+| **Cache-aside** | App checks the cache; on a miss it reads the DB, stores the result, and returns it | Keeps the cache lean; a miss adds latency | Default in interviews |
+| **Write-through** | Writes go to the cache, which synchronously writes the DB before acknowledging | Slower writes; can cache data never read; dual-write failures are possible | Reads must always be fresh and slower writes are acceptable |
+| **Write-behind** | Writes go to the cache, which flushes to the DB asynchronously | Very fast writes; data is lost if the cache crashes before flushing | High write throughput with eventual consistency (analytics, metrics) |
+| **Read-through** | The cache fetches from the DB on a miss | Centralizes logic; needs a caching library or service | Rarely in interviews, except for CDN-like infrastructure |
+
+1. **Cache-aside (Lazy Loading):** Cache-aside only caches data when needed, which keeps the cache lean. The downside is that a cache miss causes extra latency.
+    - Application checks the cache.
+    - If the data is there, return it.
+    - If not, fetch from the database, store it in the cache, and return it.
+
+<center>
+<img src="../resources/cache-aside.png" width="500"/>
+</center>
+
+2. **Write-through:** The application writes only to the cache. The cache then synchronously writes to the database before returning to the application. The write operation does not complete until both the cache and database are updated.
+
+    In practice, this requires a cache implementation that supports write-through, like a caching library with a data store plugin. When you write to the cache, the library handles calling your database write logic before acknowledging the write. Redis itself does not natively support write-through, so you need application code or a framework to implement this pattern.
+
+    > [!NOTE]
+    > Use this when reads must always return fresh data and your system can tolerate slightly slower writes.
+
+<center>
+<img src="../resources/write-through.png" width="500"/>
+</center>
+
+3. **Write-behind:** the application writes only to the cache. The cache batches and writes the data to the database asynchronously in the background.
+
+    This makes writes very fast, but introduces risk. If the cache crashes before flushing, you can lose data. This is best for workloads where occasional data loss is acceptable.
+
+    > [!NOTE]
+    > Use this when you need high write throughput and eventual consistency is acceptable. Common in analytics and metrics pipelines
+
+<center>
+<img src="../resources/write_behind.png" width="500"/>
+</center>
+
+4. **Read-through:** Your application never talks to the database directly. On a cache miss, the cache itself fetches from the database, stores the data, and returns it.
+
+    This centralizes caching logic but adds complexity and usually requires a specialized caching library or service.
+
+<center>
+<img src="../resources/read_through.png" width="500"/>
+</center>
+
+### Eviction policies
+
+- **LRU (Least Recently Used):** evicts the least recently used item. The default in many systems.
+
+```python
+#Example implementation
+
+#Double linked list and hash table
+class Node:
+    def __init__(self, key, val):
+        self.key = key
+        self.val = val
+        self.prev = None
+        self.next = None
+
+class LRUCache:
+
+    def __init__(self, capacity: int):
+        self.cap = capacity
+        self.cache = {}
+
+        self.oldest = Node(0, 0)
+        self.latest = Node(0, 0)
+        self.oldest.next = self.latest
+        self.latest.prev = self.oldest
+        
+
+    def get(self, key: int) -> int:
+        if key in self.cache:
+            self.remove(self.cache[key])
+            self.insert(self.cache[key])
+            return self.cache[key].val
+        return -1
+
+    def remove(self, node):
+        prev, next = node.prev, node.next
+        prev.next = next
+        next.prev = prev
+    
+    def insert(self, node):
+        prev, next = self.latest.prev, self.latest
+        prev.next = next.prev = node
+        node.next = next
+        node.prev = prev
+
+    def put(self, key: int, value: int) -> None:
+        if key in self.cache:
+            self.remove(self.cache[key])
+        self.cache[key] = Node(key, value)
+        self.insert(self.cache[key])
+
+        if len(self.cache) > self.cap:
+            lru = self.oldest.next
+            self.remove(lru)
+            del self.cache[lru.key]
+        
+```
+
+- **LFU (Least Frequently Used):** evicts the least frequently used item. Good when some keys stay popular, such as trending videos.
+- **FIFO (First In First Out):** evicts the oldest insertion and ignores usage. Rarely used beyond simple layers.
+- **TTL (Time To Live):** an expiration time per key, not an eviction policy by itself. Combine it with LRU or LFU. Required when data must refresh, such as API responses or session tokens.
+
+### Common caching problems
+
+1. **Cache stampede (thundering herd):** a popular key expires and many requests rebuild it at once. 
+
+    How to handle it:
+    - Request coalescing (single flight): Allow only one request to rebuild the cache while others wait for the result. This is the most effective solution.
+    - Cache warming: Refresh popular keys proactively before they expire. This only helps when using TTL-based expiration. If you invalidate cache on writes instead, warming does not prevent stampedes.
+
+<center>
+<img src="../resources/cache_stampede.png" width="500"/>
+</center>
+
+2. **Consistency:** the DB is written first, so the cache can serve stale data for a while. 
+
+    How to handle it:
+    - Cache invalidation on writes: Delete the cache entry after updating the database so it gets repopulated with fresh data.
+    - Short TTLs for stale tolerance: Let slightly stale data live temporarily if eventual consistency is acceptable.
+    - Accept eventual consistency: For feeds, metrics, and analytics, a short delay is usually fine.
+
+<center>
+<img src="../resources/cache_consistency.png" width="500"/>
+</center>
+
+3. **Hot keys:** one key gets extreme traffic, such as a celebrity profile, and overloads one node even with a high hit rate. 
+
+    How to handle it:
+    - Replicate hot keys: Store the same value on multiple cache nodes and load balance reads across them.
+    - Add a local fallback cache: Keep extremely hot values in-process to avoid pounding Redis.
+    - Apply rate limiting: Slow down abusive traffic patterns on specific keys
+
+    See [virtual nodes do not fix hot keys](#virtual-nodes-do-not-fix-hot-keys) and [scaling-reads](../patterns/scaling-reads.md).
+
+<center>
+<img src="../resources/hot_keys.png" width="500"/>
+</center>
+
+
+### Caching in an interview
+
+1. Name the bottleneck with numbers, for example "500 DB reads per second at 30 ms each".
+2. Decide what to cache: data that is read often, changes rarely, and is expensive to fetch.
+3. Choose a pattern. Default to cache-aside.
+4. Set eviction: LRU with a TTL.
+5. Address the downside: how you invalidate on writes, and what happens if Redis fails (fall back to the DB with circuit breakers).
+
+
+<br>
+
 ## Sharding
 
 Sharding splits data across multiple independent servers. Reasons: storage limit, write throughput, or read load replicas cannot absorb.
@@ -158,52 +385,6 @@ Consistent hashing decides where data lives. It does not move data when a node f
 
 Most interviews need one sentence: "DynamoDB or Cassandra uses consistent hashing under the hood." Go deeper only for infrastructure questions, such as designing a distributed database, cache, or message broker.
 
-## Caching
-
-Caching keeps frequently read data in a faster store so most reads skip the database. Reading a user profile from Postgres may take about 50 ms, while Redis takes about 1 ms. The cost is invalidation and failure handling.
-
-### Where to cache
-
-| Layer | What it holds | When to use |
-|---|---|---|
-| **External** ([Redis](../building-blocks/distributed-cache.md), Memcached) | Data shared by all app servers | Default answer for high-traffic reads |
-| **CDN** ([cdn.md](../building-blocks/cdn.md)) | Static media, close to users | Media at scale. Example: 250-300 ms from Virginia to India without a CDN, 20-40 ms from a nearby edge |
-| **Client-side** | Browser HTTP cache, mobile local storage | Offline use or repeated downloads. The backend has little control, so invalidation is harder |
-| **In-process** | Small hot values: config, feature flags, rate-limit counters | Optimization after an external cache, never a replacement. Each instance has its own copy |
-
-### Cache patterns
-
-| Pattern | How it works | Trade-off | Use when |
-|---|---|---|---|
-| **Cache-aside** | App checks the cache; on a miss it reads the DB, stores the result, and returns it | Keeps the cache lean; a miss adds latency | Default in interviews |
-| **Write-through** | Writes go to the cache, which synchronously writes the DB before acknowledging | Slower writes; can cache data never read; dual-write failures are possible | Reads must always be fresh and slower writes are acceptable |
-| **Write-behind** | Writes go to the cache, which flushes to the DB asynchronously | Very fast writes; data is lost if the cache crashes before flushing | High write throughput with eventual consistency (analytics, metrics) |
-| **Read-through** | The cache fetches from the DB on a miss | Centralizes logic; needs a caching library or service | Rarely in interviews, except for CDN-like infrastructure |
-
-Redis does not support write-through natively, so you need application code or a framework for it.
-
-### Eviction policies
-
-- **LRU:** evicts the least recently used item. The default in many systems.
-- **LFU:** evicts the least frequently used item. Good when some keys stay popular, such as trending videos.
-- **FIFO:** evicts the oldest insertion and ignores usage. Rarely used beyond simple layers.
-- **TTL:** an expiration time per key, not an eviction policy by itself. Combine it with LRU or LFU. Required when data must refresh, such as API responses or session tokens.
-
-### Common caching problems
-
-- **Cache stampede (thundering herd):** a popular key expires and many requests rebuild it at once. Use request coalescing (single flight) so one request rebuilds the key while the others wait. Cache warming helps only with TTL-based expiry.
-- **Consistency:** the DB is written first, so the cache can serve stale data for a while. Delete the cache entry after a DB write, use short TTLs, or accept eventual consistency for feeds and metrics.
-- **Hot keys:** one key gets extreme traffic, such as a celebrity profile, and overloads one node even with a high hit rate. See [virtual nodes do not fix hot keys](#virtual-nodes-do-not-fix-hot-keys) and [scaling-reads](../patterns/scaling-reads.md).
-
-### Caching in an interview
-
-1. Name the bottleneck with numbers, for example "500 DB reads per second at 30 ms each".
-2. Decide what to cache: data that is read often, changes rarely, and is expensive to fetch.
-3. Choose a pattern. Default to cache-aside.
-4. Set eviction: LRU with a TTL.
-5. Address the downside: how you invalidate on writes, and what happens if Redis fails (fall back to the DB with circuit breakers).
-
-Pick one or two problems that matter for your design instead of listing all of them. Don't cache everything: a well-indexed database is often enough.
 
 ## Scaling reads and writes
 

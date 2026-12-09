@@ -42,7 +42,7 @@ REST is the common default unless a different style has a clear advantage.
 
 **Status codes to know:** 200 OK, 201 Created, 400 Bad Request, 401 Unauthorized (not authenticated), 403 Forbidden (authenticated but not allowed), 404 Not Found, 429 Too Many Requests, 500 Server Error.
 
->[!NOTE]
+> [!NOTE]
 > Each type of input serves a different role in the API's contract. Path parameters are structural, they determine which endpoint you're hitting. Query parameters are modifiers, they change how the endpoint behaves. Request body is payload, it's the data you're actually working with.
 
 ```

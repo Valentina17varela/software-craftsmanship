@@ -280,12 +280,9 @@ Sharding splits data across multiple independent servers. Reasons: storage limit
 
 Partitioning and sharding are often used interchangeably. Strictly, partitioning splits a table inside one database instance (horizontal: rows per partition, such as one partition per year of orders; vertical: columns per partition). Sharding splits data across machines. Be clear whether your data lives on one machine or many.
 
-### The shard key decides everything
-
-For a user-centric app like Instagram, shard by `user_id`:
-
-- A user's posts, likes, and comments live on one shard, so user-scoped queries are fast.
-- Global queries ("trending posts across all users") must hit every shard and merge results.
+When you decide to shard, you need to make two decisions that work together:
+- **What to shard by:** The field or column you use to split the data. It defines how the data is grouped.
+- **How to distribute it:** The rule for assigning those groups to shards. It defines how the data is distributed across machines.
 
 ### Choosing a good shard key
 
@@ -301,7 +298,39 @@ For a user-centric app like Instagram, shard by `user_id`:
 | **Range** | Key ranges per shard (A-F, G-M, ...) | Good for range queries; natural for multi-tenant SaaS | Hot spots if one range gets most traffic |
 | **Directory** | Lookup table maps key to shard | Flexible | Extra lookup on every request; rarely worth it |
 
-Hash sharding is the default, and what interviewers assume unless you say otherwise. Range sharding fits multi-tenant systems, where each tenant queries only its own range. Directory sharding adds a lookup to every request and a single point of failure, so it rarely appears in interviews.
+
+1. Hash based: Hash sharding uses a hash function to evenly distribute records across shards. The big advantage of hash-based sharding is even distribution. Since the hash function scrambles the input values, new users get distributed evenly across all shards.
+
+    The downside shows up when you need to add or remove shards. If you go from 4 shards to 5, the modulo operation changes from % 4 to % 5, which means almost every record maps to a different shard. You have to move massive amounts of data around. ( This is where consistent hashing comes in)
+
+```
+shard = hash(user_id) % 4
+
+User 42  → hash(42) % 4 = Shard 2
+User 99  → hash(99) % 4 = Shard 3
+User 123 → hash(123) % 4 = Shard 1
+```
+
+2. Range based: Range sharding is the most straightforward. It just groups records by a continuous range of values. The main advantage of range-based sharding is simplicity and support for efficient range scans. If you need all orders between user IDs 500K and 600K, you only hit one shard.
+```
+Shard 1 → User IDs 1–1M
+Shard 2 → User IDs 1M–2M
+Shard 3 → User IDs 2M–3M
+```
+
+3. Directory based: uses a lookup table to decide where each record lives. Instead of using a formula, you store shard assignments in a mapping table or service.
+
+    The power of directory-based sharding is flexibility. If a particular user generates tons of traffic, you can move them to a dedicated shard. If you need to rebalance load, you just update the mapping table. You can implement complex sharding logic that would be impossible with a simple hash function.
+
+    The downside is that every single request requires a lookup. Before you can query user data, you have to ask the directory service which shard that user lives on. This adds latency to every request and makes the directory service a critical dependency. If the directory goes down, your entire system stops working even if all the data shards are healthy.
+
+```
+user_to_shard
+---------------
+User 15   → Shard 1
+User 87   → Shard 4
+User 204  → Shard 2
+```
 
 ### Problems sharding creates
 
@@ -317,8 +346,31 @@ flowchart LR
 - **Cross-shard queries:** a global query such as "top 10 posts" hits every shard. Cache its result for a few minutes, denormalize the data onto the user's shard, or precompute it with a background job. Accept the cost only for rare queries.
 - **Resharding:** adding a shard means moving a lot of data. Consistent hashing limits how much moves.
 
+<center>
+<img src="../resources/hot_spot.png" width="500"/>
+</center>
+
+<center>
+<img src="../resources/cross_shard.png" width="500"/>
+</center>
+
 > [!NOTE]
 > Do not shard early. A well-tuned single database with replicas handles much more than most people expect. Do the capacity math first. For example, 10K writes per second and 100 GB of data usually do not need sharding. Then name the shard key and its trade-off: fast for X queries, slow for Y queries.
+
+#### How to solve it?
+
+1. **Design to avoid cross-shard transactions:** This is the best solution. If you shard users by user_id, keep all of a user's data on their shard. Account balance, transaction history, profile information, all on one shard. Now all your transactions are single-shard transactions, which are fast and reliable.
+
+2. **Use sagas for multi-shard operations:** When you absolutely need to coordinate across shards, use the saga pattern. Break the operation into a sequence of independent steps, each with a compensating action. If step 3 fails, you run compensating actions for steps 2 and 1 to undo the work. This gives you eventual consistency without the fragility of 2PC.
+
+```
+For example, transferring money between users on different shards:
+Deduct money from User A's account (shard 1)
+Add money to User B's account (shard 2)
+If step 2 fails, refund User A (compensating action)
+```
+
+3. **Accept eventual consistency:** For many operations, strict consistency isn't required. If you're updating a user's follower count and that count is denormalized across multiple shards for fast profile lookups, it's fine if some shards show different counts for a few seconds. Eventually all shards will converge to the correct number. This is much simpler than coordinating a distributed transaction, and for most applications, a brief period of inconsistency is acceptable.
 
 ### Sharding in modern databases
 

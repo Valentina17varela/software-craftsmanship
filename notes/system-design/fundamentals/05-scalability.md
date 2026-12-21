@@ -397,22 +397,30 @@ Then propose a shard key from the access patterns ("most queries are scoped to o
 
 With `hash(key) % N`, changing N (adding or removing a server) remaps almost every key. With millions of cache entries, that is a disaster.
 
+<center>
+<img src="../resources/consistent_hashing_1.png" width="500"/>
+</center>
+
+<center>
+<img src="../resources/consistent_hashing_2.png" width="500"/>
+</center>
+
+
 ### The idea
 
 Place both servers and keys on a ring. A key belongs to the first server found going clockwise.
 
-```mermaid
-flowchart TB
-    subgraph Ring["Hash ring"]
-        direction LR
-        A((Server A)) --> K1[key 1] --> B((Server B)) --> K2[key 2] --> C((Server C)) --> K3[key 3] --> A
-    end
-    NEW((New server D)) -. "takes only keys between<br/>its predecessor and itself" .-> Ring
-```
+<center>
+<img src="../resources/consistent_hashing_3.png" width="500"/>
+</center>
 
 - **Add a server:** only the keys between the new server and its predecessor move.
 - **Remove a server:** only its keys move to the next server clockwise.
 - Result: about 10% of keys move when adding one server to a 10-server cluster, instead of about 90% with modulo hashing.
+
+<center>
+<img src="../resources/consistent_hashing_4.png" width="500"/>
+</center>
 
 Where it is used: Memcached (cache nodes), Cassandra and DynamoDB (sharding), some load balancers, and CDNs.
 
@@ -424,6 +432,10 @@ Redis Cluster does not use a ring. It splits the key space into 16,384 hash slot
 ### Virtual nodes do not fix hot keys
 
 Virtual nodes spread keys evenly, but they do not spread traffic. A concert that gets 100x the reads of other events still overloads one node. The fixes are:
+
+<center>
+<img src="../resources/consistent_hashing_5.png" width="500"/>
+</center>
 
 - **Read replicas** for popular keys, with reads load-balanced across them (the most common fix).
 - **Key salting:** append a suffix such as `taylor-swift-{0..9}` so the key lands on several nodes, then aggregate the reads.
